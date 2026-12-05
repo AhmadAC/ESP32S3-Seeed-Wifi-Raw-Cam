@@ -2,9 +2,9 @@ name: Compile Xiao ESP32S3 Firmware
 
 on:
   push:
-    branches: [ "ESPWatchCam" ]
+    branches: [ "espnow" ]
   pull_request:
-    branches: [ "ESPWatchCam" ]
+    branches: [ "espnow" ]
 
 jobs:
   build:
