@@ -8,6 +8,15 @@
 // The watch announces which of raw / ESP-NOW it wants with "pyCAM_XP_<mask>"
 // (1 = raw, 2 = ESP-NOW, 4 = BLE). A watch that never sends it gets raw only,
 // which is exactly the previous behaviour.
+//
+// Build notes:
+//   * Targets the ESP-IDF 5.x based Arduino core (platform espressif32 9.0.0) and
+//     NimBLE-Arduino 2.x. The ESP-NOW receive callback and the ESP-NOW rate API
+//     differ between IDF 4.x and 5.x, so both variants are selected by version checks.
+//   * The Arduino core's prebuilt sdkconfig may enable BLE 5 extended advertising, in
+//     which case NimBLEDevice::getAdvertising() returns NimBLEExtAdvertising. Both
+//     advertising styles are handled below (legacy PDUs are used either way so every
+//     phone and watch can see the device).
 #include <Arduino.h>
 #include <WiFi.h>
 #include <esp_now.h>
@@ -55,6 +64,14 @@
 #define BLE_DEVICE_NAME     "pyCAM-XIAO"          // watch matches the "pyCAM" prefix
 #define BLE_SERVICE_UUID    "7d1c0001-3a0e-4f5b-9c11-5e57a7c4c0de"
 #define BLE_VIDEO_CHR_UUID  "7d1c0002-3a0e-4f5b-9c11-5e57a7c4c0de"
+#define BLE_TX_POWER_DBM    9
+
+// True when the Arduino core's sdkconfig turned on BLE 5 extended advertising.
+#if defined(CONFIG_BT_NIMBLE_EXT_ADV) && CONFIG_BT_NIMBLE_EXT_ADV
+#define CAM_BLE_EXT_ADV     1
+#else
+#define CAM_BLE_EXT_ADV     0
+#endif
 
 uint8_t pyControllerMac[6];
 uint8_t cam_mac[6];
@@ -91,6 +108,16 @@ static void registerController(const uint8_t *mac) {
         if (!esp_now_is_peer_exist(pyControllerMac)) {
             esp_now_add_peer(&peerInfo);
         }
+
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 1, 0)
+        // IDF 5.x replaced the global ESP-NOW rate call with a per-peer rate config.
+        // 24 Mbps OFDM is much faster than the 1 Mbps default and still robust.
+        esp_now_rate_config_t rateConfig = {};
+        rateConfig.phymode = WIFI_PHY_MODE_11G;
+        rateConfig.rate = WIFI_PHY_RATE_24M;
+        esp_now_set_peer_rate_config(pyControllerMac, &rateConfig);
+#endif
+
         isConnected = true;
         xportMask = XPORT_RAW;   // until the watch announces its own choice
     }
@@ -100,9 +127,9 @@ static void registerController(const uint8_t *mac) {
 }
 
 // ----------------------------------------------------
-// ESP-NOW Receive Callback (Listens for Handshake / Controls)
+// ESP-NOW packet handling (Handshake / Controls)
 // ----------------------------------------------------
-void onDataRecv(const uint8_t *mac, const uint8_t *incomingData, int len) {
+static void handleEspNowPacket(const uint8_t *mac, const uint8_t *incomingData, int len) {
     if (len >= 14 && strncmp((const char *)incomingData, "pyCAR_DISCOVER", 14) == 0) {
         Serial.println("Received 'pyCAR_DISCOVER' via ESP-NOW!");
         registerController(mac);
@@ -127,25 +154,46 @@ void onDataRecv(const uint8_t *mac, const uint8_t *incomingData, int len) {
     }
 }
 
+// ESP-NOW receive callback. IDF 5.x passes a receive-info struct (source MAC inside it)
+// instead of the bare MAC pointer used by IDF 4.x.
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 0, 0)
+void onDataRecv(const esp_now_recv_info_t *info, const uint8_t *incomingData, int len) {
+    handleEspNowPacket(info->src_addr, incomingData, len);
+}
+#else
+void onDataRecv(const uint8_t *mac, const uint8_t *incomingData, int len) {
+    handleEspNowPacket(mac, incomingData, len);
+}
+#endif
+
 // ----------------------------------------------------
-// BLE (NimBLE peripheral): the watch is the central
+// BLE (NimBLE-Arduino 2.x peripheral): the watch is the central
 // ----------------------------------------------------
+static void startBleAdvertising() {
+#if CAM_BLE_EXT_ADV
+    NimBLEDevice::startAdvertising(0);   // extended advertising instance 0
+#else
+    NimBLEDevice::startAdvertising();
+#endif
+}
+
 class CamServerCallbacks : public NimBLEServerCallbacks {
-    void onConnect(NimBLEServer *server, ble_gap_conn_desc *desc) override {
-        bleConnHandle = desc->conn_handle;
-        server->updateConnParams(desc->conn_handle, 12, 12, 0, 400);   // 15 ms interval for throughput
+    void onConnect(NimBLEServer *server, NimBLEConnInfo &connInfo) override {
+        uint16_t handle = connInfo.getConnHandle();
+        bleConnHandle = handle;
+        server->updateConnParams(handle, 12, 12, 0, 400);   // 15 ms interval for throughput
         Serial.println("BLE: watch connected");
     }
-    void onDisconnect(NimBLEServer *server) override {
+    void onDisconnect(NimBLEServer *server, NimBLEConnInfo &connInfo, int reason) override {
         bleSubscribed = false;
         bleConnHandle = 0xFFFF;
-        Serial.println("BLE: watch disconnected, advertising again");
-        NimBLEDevice::startAdvertising();
+        Serial.printf("BLE: watch disconnected (reason %d), advertising again\n", reason);
+        startBleAdvertising();
     }
 };
 
 class CamChrCallbacks : public NimBLECharacteristicCallbacks {
-    void onSubscribe(NimBLECharacteristic *chr, ble_gap_conn_desc *desc, uint16_t subValue) override {
+    void onSubscribe(NimBLECharacteristic *chr, NimBLEConnInfo &connInfo, uint16_t subValue) override {
         bleSubscribed = (subValue & 0x0001) != 0;
         Serial.printf("BLE: notifications %s\n", bleSubscribed ? "enabled" : "disabled");
     }
@@ -157,20 +205,50 @@ static CamChrCallbacks bleChrCallbacks;
 static void setupBle() {
     NimBLEDevice::init(BLE_DEVICE_NAME);
     NimBLEDevice::setMTU(247);
-    NimBLEDevice::setPower(ESP_PWR_LVL_P9);
+    NimBLEDevice::setPower(BLE_TX_POWER_DBM);   // NimBLE 2.x takes dBm, not an esp_power_level_t
 
     bleServer = NimBLEDevice::createServer();
-    bleServer->setCallbacks(&bleServerCallbacks);
+    bleServer->setCallbacks(&bleServerCallbacks, false);   // statically allocated, never delete
 
     NimBLEService *service = bleServer->createService(BLE_SERVICE_UUID);
     bleVideoChr = service->createCharacteristic(BLE_VIDEO_CHR_UUID, NIMBLE_PROPERTY::NOTIFY);
     bleVideoChr->setCallbacks(&bleChrCallbacks);
     service->start();
 
+#if CAM_BLE_EXT_ADV
+    // Extended-advertising build: describe a legacy, connectable, scannable advertisement.
+    // Advertising data carries the flags and service UUID; the name goes in the scan response
+    // (a 128-bit UUID plus the name would not fit the 31 byte legacy limit together).
+    NimBLEExtAdvertising *advertising = NimBLEDevice::getAdvertising();
+
+    NimBLEExtAdvertisement advData;
+    advData.setLegacyAdvertising(true);
+    advData.setConnectable(true);
+    advData.setScannable(true);
+    advData.setFlags(0x06);   // LE general discoverable, BR/EDR not supported
+    advData.addServiceUUID(BLE_SERVICE_UUID);
+
+    NimBLEExtAdvertisement scanData;
+    scanData.setName(BLE_DEVICE_NAME);
+
+    if (!advertising->setInstanceData(0, advData)) {
+        Serial.println("BLE: failed to set advertising data");
+    }
+    if (!advertising->setScanResponseData(0, scanData)) {
+        Serial.println("BLE: failed to set scan response data");
+    }
+    if (!advertising->start(0)) {
+        Serial.println("BLE: failed to start advertising");
+    }
+#else
     NimBLEAdvertising *advertising = NimBLEDevice::getAdvertising();
     advertising->addServiceUUID(BLE_SERVICE_UUID);
-    advertising->setScanResponse(true);
-    advertising->start();
+    advertising->setName(BLE_DEVICE_NAME);
+    advertising->enableScanResponse(true);
+    if (!advertising->start()) {
+        Serial.println("BLE: failed to start advertising");
+    }
+#endif
     Serial.println("BLE: advertising as " BLE_DEVICE_NAME);
 }
 
@@ -288,6 +366,7 @@ static void sendFrameBle(const camera_fb_t *fb) {
 
         bool sent = false;
         for (int attempt = 0; attempt < 20; attempt++) {
+            // NimBLE 2.x returns false when the controller buffers are full
             if (bleVideoChr->notify(packet, CV_HEADER_LEN + len)) {
                 sent = true;
                 break;
@@ -318,9 +397,12 @@ void setup() {
     }
 
 #if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(4, 4, 0)
-    // Default rate for injected frames and ESP-NOW is 1 Mbps, which caps throughput
-    // at a few frames per second. 24 Mbps OFDM is much faster and still robust.
+    // Default rate for injected frames is 1 Mbps, which caps throughput at a few frames
+    // per second. 24 Mbps OFDM is much faster and still robust. (The ESP-NOW rate is set
+    // per peer in registerController() on IDF 5.x.)
     esp_wifi_config_80211_tx_rate(WIFI_IF_STA, WIFI_PHY_RATE_24M);
+#endif
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(4, 4, 0) && ESP_IDF_VERSION < ESP_IDF_VERSION_VAL(5, 1, 0)
     esp_wifi_config_espnow_rate(WIFI_IF_STA, WIFI_PHY_RATE_24M);
 #endif
 
@@ -328,7 +410,7 @@ void setup() {
     Serial.println("Waiting for PyController to broadcast 'pyCAR_DISCOVER'...");
 
     // --- 2. Camera Initialization ---
-    camera_config_t config;
+    camera_config_t config = {};   // zero-init: newer esp32-camera versions have extra fields
     config.ledc_channel = LEDC_CHANNEL_0;
     config.ledc_timer   = LEDC_TIMER_0;
     config.pin_d0       = Y2_GPIO_NUM;
@@ -353,6 +435,7 @@ void setup() {
     config.frame_size   = FRAMESIZE_QVGA;
     config.jpeg_quality = 12;
     config.fb_count     = 2;
+    config.fb_location  = CAMERA_FB_IN_PSRAM;
     config.grab_mode    = CAMERA_GRAB_LATEST;
 
     if (esp_camera_init(&config) != ESP_OK) {
