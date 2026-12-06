@@ -2,9 +2,10 @@ name: Compile Xiao ESP32S3 Firmware
 
 on:
   push:
-    branches: [ "espnow" ]
+    branches: [ "**" ]
   pull_request:
-    branches: [ "espnow" ]
+    branches: [ "**" ]
+  workflow_dispatch:
 
 jobs:
   build:
