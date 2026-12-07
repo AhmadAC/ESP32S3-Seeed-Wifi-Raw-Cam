@@ -91,6 +91,20 @@ uint16_t rawSeq = 0;
 uint32_t statFrames = 0;
 uint32_t statDropped = 0;
 uint32_t statLastLog = 0;
+uint32_t statBadJpeg = 0;          // frames skipped because they were not a complete JPEG
+uint32_t lastFrameLen = 0;
+uint8_t  lastHead[4] = {0};
+uint8_t  lastTail[2] = {0};
+
+// A good frame starts with FF D8 and ends with FF D9 (the camera driver trims to the EOI).
+// Sending a truncated frame only wastes airtime and the watch cannot decode it anyway.
+static bool jpegLooksComplete(const camera_fb_t *fb) {
+    if (fb->len < 4 || fb->buf[0] != 0xFF || fb->buf[1] != 0xD8) return false;
+    for (size_t i = fb->len; i >= 2 && i + 16 >= fb->len; i--) {      // EOI within the last 16 bytes
+        if (fb->buf[i - 2] == 0xFF && fb->buf[i - 1] == 0xD9) return true;
+    }
+    return false;
+}
 
 // ----------------------------------------------------
 // Controller registration (shared by both hello messages)
@@ -470,7 +484,10 @@ void loop() {
 
     camera_fb_t *fb = esp_camera_fb_get();
     if (fb) {
-        if (fb->len > 0 && fb->len <= MAX_JPEG_BYTES) {
+        if (fb->len > 0 && fb->len <= MAX_JPEG_BYTES && jpegLooksComplete(fb)) {
+            lastFrameLen = fb->len;
+            memcpy(lastHead, fb->buf, 4);
+            memcpy(lastTail, fb->buf + fb->len - 2, 2);
             frameCounter++;
             if (wantRaw) sendFrameRaw(fb);
             if (wantNow) sendFrameEspNow(fb);
@@ -478,6 +495,7 @@ void loop() {
             statFrames++;
         } else {
             statDropped++;
+            if (fb->len > 0) statBadJpeg++;
         }
         esp_camera_fb_return(fb);
     }
@@ -485,8 +503,12 @@ void loop() {
     uint32_t now = millis();
     if (now - statLastLog > 5000) {
         statLastLog = now;
-        Serial.printf("frames sent %u, dropped %u, raw=%d espnow=%d ble=%d\n",
-                      (unsigned)statFrames, (unsigned)statDropped, wantRaw, wantNow, wantBle);
+        Serial.printf("frames sent %u, dropped %u (incomplete jpeg %u), raw=%d espnow=%d ble=%d\n",
+                      (unsigned)statFrames, (unsigned)statDropped, (unsigned)statBadJpeg, wantRaw, wantNow, wantBle);
+        // What the watch should be receiving: SOI = FF D8, EOI = FF D9
+        Serial.printf("last frame: %u bytes, starts %02X %02X %02X %02X, ends %02X %02X\n",
+                      (unsigned)lastFrameLen, lastHead[0], lastHead[1], lastHead[2], lastHead[3],
+                      lastTail[0], lastTail[1]);
     }
     delay(5);
 }
