@@ -1,0 +1,257 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+  <title>pyCAM Control Center</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div id="toast-notification"><span id="toast-message">Notification</span></div>
+
+  <header>
+    <div class="head-row">
+      <div>
+        <h1>pyCAM Control Center</h1>
+        <div class="status-line"><span id="status-dot"></span><span id="status-text">Disconnected</span></div>
+      </div>
+      <span id="backend-badge" class="badge">Core BLE</span>
+    </div>
+    <div class="glass device-bar">
+      <div class="grow">
+        <div class="label">Camera</div>
+        <div class="row tight">
+          <div id="device-name">None Connected</div>
+          <button type="button" class="chip" onclick="openRenameModal()">✎ Rename</button>
+        </div>
+      </div>
+      <button id="connect-btn" type="button" class="btn primary" onclick="toggleConnection()"><span>Connect BLE</span></button>
+    </div>
+  </header>
+
+  <main>
+    <!-- ================= CAMERA ================= -->
+    <section id="tab-camera" class="tab-panel">
+      <div class="card">
+        <div class="card-title">Live view <span id="live-fps" class="muted right"></span></div>
+        <div class="live-box">
+          <canvas id="live-canvas" width="320" height="240"></canvas>
+          <div id="live-placeholder">Live view streams over Bluetooth (a few frames per second).</div>
+        </div>
+        <button id="live-btn" type="button" class="btn" onclick="toggleLive()"><span>Start live view</span></button>
+      </div>
+
+      <div class="card">
+        <div class="card-title">Capture <span id="rec-timer" class="rec-timer right"></span></div>
+        <div class="grid2">
+          <button id="photo-btn" type="button" class="btn big" onclick="takePhoto()">📷 <span>Take photo</span></button>
+          <button id="rec-btn" type="button" class="btn big" onclick="toggleRecording()">⏺ <span>Record video</span></button>
+        </div>
+        <div id="last-capture" class="muted pad-top">Files are saved on the camera. Use the Files tab to view or download them.</div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">Image settings</div>
+        <label class="field">Stream / live resolution
+          <select id="cfg-fss" onchange="setCfg('fss', this.value)"></select></label>
+        <div class="hint">Keep 320 × 240 for the watch. Larger sizes may exceed what the watch link can carry.</div>
+        <label class="field">Photo resolution
+          <select id="cfg-fsp" onchange="setCfg('fsp', this.value)"></select></label>
+        <label class="field">Video resolution
+          <select id="cfg-fsv" onchange="setCfg('fsv', this.value)"></select></label>
+        <label class="field">Stream JPEG quality <b id="lbl-qs">12</b>
+          <input type="range" id="cfg-qs" min="4" max="63" value="12" oninput="onSlider('cfg-qs','qs','lbl-qs')"></label>
+        <div class="range-hint"><span>best</span><span>smallest</span></div>
+        <label class="field">Photo JPEG quality <b id="lbl-qp">10</b>
+          <input type="range" id="cfg-qp" min="4" max="63" value="10" oninput="onSlider('cfg-qp','qp','lbl-qp')"></label>
+        <label class="field">Brightness <b id="lbl-br">0</b>
+          <input type="range" id="cfg-br" min="-2" max="2" step="1" value="0" oninput="onSlider('cfg-br','br','lbl-br',v=>v>0?'+'+v:''+v)"></label>
+        <label class="field">Contrast <b id="lbl-ct">0</b>
+          <input type="range" id="cfg-ct" min="-2" max="2" step="1" value="0" oninput="onSlider('cfg-ct','ct','lbl-ct',v=>v>0?'+'+v:''+v)"></label>
+        <label class="field">Saturation <b id="lbl-sa">0</b>
+          <input type="range" id="cfg-sa" min="-2" max="2" step="1" value="0" oninput="onSlider('cfg-sa','sa','lbl-sa',v=>v>0?'+'+v:''+v)"></label>
+        <label class="switch-row">Flip vertically <input type="checkbox" id="cfg-vf" onchange="setCfg('vf', this.checked?1:0)"></label>
+        <label class="switch-row">Mirror horizontally <input type="checkbox" id="cfg-hm" onchange="setCfg('hm', this.checked?1:0)"></label>
+        <label class="field">Frame-rate limit
+          <select id="cfg-fps" onchange="setCfg('fps', this.value)">
+            <option value="0">Unlimited</option><option value="5">5 fps</option><option value="10">10 fps</option>
+            <option value="15">15 fps</option><option value="20">20 fps</option><option value="25">25 fps</option>
+          </select></label>
+        <label class="field">Maximum video length
+          <select id="cfg-maxrec" onchange="setCfg('maxrec', this.value)">
+            <option value="30">30 s</option><option value="60">1 min</option><option value="120">2 min</option>
+            <option value="300">5 min</option><option value="600">10 min</option><option value="1800">30 min</option>
+          </select></label>
+      </div>
+    </section>
+
+    <!-- ================= FILES ================= -->
+    <section id="tab-files" class="tab-panel">
+      <div class="card">
+        <div class="card-title">Storage
+          <span class="right"><button type="button" class="chip" onclick="refreshFiles()">↻ Refresh</button></span></div>
+        <div class="bar"><div id="sto-bar"></div></div>
+        <div id="sto-info" class="muted pad-top">—</div>
+        <div id="http-info" class="muted"></div>
+        <label class="switch-row">Prefer Wi-Fi downloads when available
+          <input type="checkbox" id="pref-http" onchange="prefs.preferHttp=this.checked;prefs.save();" checked></label>
+      </div>
+
+      <div id="xfer-card" class="card" style="display:none">
+        <div class="card-title">Downloading <span id="xfer-count" class="muted right"></span></div>
+        <div id="xfer-name" class="file-name"></div>
+        <div class="bar"><div id="xfer-bar"></div></div>
+        <div class="row between pad-top"><span id="xfer-extra" class="muted"></span>
+          <button type="button" class="chip" onclick="cancelTransfer()">Cancel</button></div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">Photos &amp; videos <span id="files-status" class="muted right"></span></div>
+        <div id="file-list"></div>
+        <div class="hint">Videos are standard MJPEG .avi files: they play here, in VLC / Infuse, and on a computer. Photos can be saved straight to your camera roll from the share sheet.</div>
+      </div>
+    </section>
+
+    <!-- ================= NETWORK ================= -->
+    <section id="tab-network" class="tab-panel">
+      <div class="card">
+        <div class="card-title"><span id="wifi-dot" class="dot"></span> Wi-Fi</div>
+        <div id="wifi-state" class="strong">—</div>
+        <div id="wifi-saved" class="muted"></div>
+        <div id="wifi-ip" class="muted"></div>
+        <div id="wifi-channel-warn" class="warn-box" style="display:none">
+          The router is on a different channel than the watch link, so ESP-NOW and raw video are paused. Bluetooth keeps working. Disconnect Wi-Fi to resume them.
+        </div>
+
+        <div class="row pad-top"><button type="button" class="btn" onclick="scanWifi()"><span id="wifi-scan-btn-label">Scan</span></button></div>
+        <div id="wifi-scan-list"></div>
+
+        <label class="field">Network name (SSID)
+          <input id="wifi-ssid" type="text" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" maxlength="32"></label>
+        <label class="field">Password
+          <div class="row tight"><input id="wifi-pass" type="password" class="grow" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" maxlength="63">
+            <button type="button" class="chip" onclick="togglePassVisibility()">Show</button></div></label>
+        <div class="grid2">
+          <button type="button" class="btn" onclick="saveWifi(false)">Save</button>
+          <button type="button" class="btn primary" onclick="saveWifi(true)">Save &amp; connect</button>
+          <button type="button" class="btn" onclick="wifiAction('wifi_connect')">Connect</button>
+          <button type="button" class="btn" onclick="wifiAction('wifi_disconnect')">Disconnect</button>
+        </div>
+        <button type="button" class="btn danger" onclick="wifiAction('wifi_forget')">Forget network</button>
+        <label class="switch-row">Connect automatically at power-up
+          <input type="checkbox" id="wifi-auto" onchange="setCfg('wauto', this.checked?1:0)"></label>
+        <div class="hint">The password is sent over Bluetooth, stored only on the camera and never shown again.</div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">Clock</div>
+        <div id="clock-info" class="mono">—</div>
+        <div class="grid2 pad-top">
+          <button type="button" class="btn primary" onclick="syncTimeNow()">Sync from this phone</button>
+          <button type="button" class="btn" onclick="ntpNow()">Sync via internet (NTP)</button>
+        </div>
+        <label class="switch-row">Sync automatically when I connect
+          <input type="checkbox" id="pref-autotime" onchange="prefs.autoTime=this.checked;prefs.save();" checked></label>
+        <label class="switch-row">Run NTP after joining Wi-Fi
+          <input type="checkbox" id="ntp-auto" onchange="setCfg('ntpauto', this.checked?1:0)"></label>
+        <div class="hint">The camera has no battery-backed clock; the time is lost at power-off. It is used for file names and dates.</div>
+      </div>
+    </section>
+
+    <!-- ================= RADIO ================= -->
+    <section id="tab-radio" class="tab-panel">
+      <div class="card">
+        <div class="card-title">Watch / PyController link</div>
+        <label class="switch-row">ESP-NOW enabled <input type="checkbox" id="rad-espnow" onchange="setCfg('espnow', this.checked?1:0)"></label>
+        <label class="switch-row">Auto-answer pyCAR discovery <input type="checkbox" id="rad-pycar" onchange="setCfg('pycar', this.checked?1:0)"></label>
+        <div class="hint">With auto-answer off the camera ignores pyCAR_DISCOVER / CV_HELLO broadcasts. An already linked controller keeps working until you forget it.</div>
+        <div class="kv"><span>Linked controller</span><b id="rad-ctlr">—</b></div>
+        <div class="kv"><span>Watch asked for</span><b id="rad-req">—</b></div>
+        <div class="kv"><span>Status</span><b id="rad-run">—</b></div>
+        <button type="button" class="btn" onclick="sendCommand('forget_ctlr').catch(()=>{})">Forget controller</button>
+      </div>
+      <div class="card">
+        <div class="card-title">Allowed video transports</div>
+        <label class="switch-row">Raw 802.11 injection <input type="checkbox" id="rad-raw" onchange="setAllowBit(XPORT.RAW,this.checked)"></label>
+        <label class="switch-row">ESP-NOW <input type="checkbox" id="rad-now" onchange="setAllowBit(XPORT.ESPNOW,this.checked)"></label>
+        <label class="switch-row">Bluetooth <input type="checkbox" id="rad-ble" onchange="setAllowBit(XPORT.BLE,this.checked)"></label>
+        <div class="kv"><span>Bluetooth</span><b id="rad-blevid">—</b></div>
+        <div class="hint">The watch still chooses among the allowed transports. Switching one off here overrides the watch.</div>
+      </div>
+    </section>
+
+    <!-- ================= DEVICE ================= -->
+    <section id="tab-device" class="tab-panel">
+      <div class="card">
+        <div class="card-title">Device</div>
+        <div id="dev-info" class="mono">—</div>
+        <div class="grid2 pad-top">
+          <button type="button" class="btn" onclick="openRenameModal()">Rename Bluetooth</button>
+          <button type="button" class="btn" onclick="sendCommand('remount').catch(()=>{})">Re-scan SD card</button>
+          <button type="button" class="btn" onclick="rebootCamera()">Restart camera</button>
+          <button type="button" class="btn danger" onclick="factoryReset()">Reset settings</button>
+        </div>
+      </div>
+      <div class="card terminal-card">
+        <div class="card-title">Diagnostic terminal <span id="ble-counters" class="muted mono right">RX: 0 | TX: 0</span></div>
+        <div class="row between"><button type="button" class="chip" onclick="exportTerminalLogs()">Export</button>
+          <button type="button" class="chip" onclick="clearLogs()">Clear</button></div>
+        <div id="terminal"><div class="muted">Ready.</div></div>
+        <form onsubmit="handleSendCustom(event)" class="row tight">
+          <input id="cmd-input" class="grow" type="text" placeholder="command (status, ls, photo, …)" autocapitalize="none" autocorrect="off" spellcheck="false">
+          <button type="submit" class="btn">Send</button>
+        </form>
+      </div>
+    </section>
+  </main>
+
+  <nav>
+    <button class="tab-btn" data-tab="camera" onclick="switchTab('camera')"><i>📷</i>Camera</button>
+    <button class="tab-btn" data-tab="files" onclick="switchTab('files')"><i>🗂</i>Files</button>
+    <button class="tab-btn" data-tab="network" onclick="switchTab('network')"><i>📶</i>Network</button>
+    <button class="tab-btn" data-tab="radio" onclick="switchTab('radio')"><i>📡</i>Radio</button>
+    <button class="tab-btn" data-tab="device" onclick="switchTab('device')"><i>⚙️</i>Device</button>
+  </nav>
+
+  <!-- Rename modal -->
+  <div id="rename-modal" class="modal-backdrop">
+    <form class="modal" onsubmit="submitRename(event)">
+      <div class="card-title">Rename Bluetooth device</div>
+      <div class="row tight">
+        <span id="rename-prefix" class="prefix">pyCAM-</span>
+        <input id="rename-input" class="grow" type="text" maxlength="18" oninput="onRenameChange()" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" placeholder="e.g. Garden">
+      </div>
+      <div class="row between"><span class="muted">ASCII only</span><span id="rename-count" class="muted mono">0 / 18</span></div>
+      <label class="switch-row">Use a custom full name <input type="checkbox" id="rename-custom" onchange="onRenameChange()"></label>
+      <div id="rename-warn" class="warn-box" style="display:none">The watch finds the camera by the “pyCAM” prefix. Without it the watch will not connect.</div>
+      <div class="hint">The camera restarts to apply the name and this app reconnects automatically. If iOS still shows the old name, forget it in Settings ▸ Bluetooth.</div>
+      <div class="row between">
+        <button type="button" class="btn" onclick="resetRenameDefault()">Default</button>
+        <div class="row tight"><button type="button" class="btn" onclick="closeRenameModal()">Cancel</button>
+          <button type="submit" class="btn primary">Save</button></div>
+      </div>
+    </form>
+  </div>
+
+  <!-- Viewer modal -->
+  <div id="viewer-modal" class="modal-backdrop">
+    <div class="modal viewer">
+      <div class="card-title"><span id="viewer-title"></span></div>
+      <img id="viewer-img" alt="">
+      <canvas id="viewer-video" width="320" height="240"></canvas>
+      <div id="viewer-controls" class="row tight">
+        <button type="button" id="viewer-play" class="chip" onclick="viewerTogglePlay()">▶</button>
+        <input type="range" id="viewer-seek" class="grow" min="0" max="1" value="0" oninput="viewerSeek(this.value)">
+        <span id="viewer-time" class="muted mono"></span>
+      </div>
+      <div class="row between"><button type="button" id="viewer-save" class="btn">Save / Share</button>
+        <button type="button" class="btn primary" onclick="closeViewer()">Close</button></div>
+    </div>
+  </div>
+
+  <script src="ble.js"></script>
+  <script src="camera.js"></script>
+  <script src="files.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

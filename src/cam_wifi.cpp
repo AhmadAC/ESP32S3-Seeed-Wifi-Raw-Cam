@@ -1,0 +1,257 @@
+#include "cam_wifi.h"
+#include "cam_config.h"
+#include "cam_storage.h"
+#include "cam_ble.h"
+#include <WiFi.h>
+#include <WebServer.h>
+#include <esp_wifi.h>
+#include <esp_sntp.h>
+
+enum WifiState { WS_IDLE, WS_CONNECTING, WS_CONNECTED, WS_FAILED };
+
+static WifiState g_state = WS_IDLE;
+static uint32_t  g_t0 = 0;
+static bool      g_scanning = false;
+static WebServer *g_http = nullptr;
+static uint32_t  g_ntpDeadline = 0;
+
+static void restoreControllerChannel() {
+    esp_wifi_set_channel(WIFI_CHANNEL, WIFI_SECOND_CHAN_NONE);
+}
+
+static void toHex(const char *in, char *out, size_t outLen) {
+    static const char *h = "0123456789abcdef";
+    size_t n = strlen(in), j = 0;
+    for (size_t i = 0; i < n && j + 2 < outLen; i++) {
+        out[j++] = h[(uint8_t)in[i] >> 4];
+        out[j++] = h[(uint8_t)in[i] & 15];
+    }
+    out[j] = 0;
+}
+
+// ----------------------------------------------------
+// HTTP download server (only runs while joined to a router)
+// ----------------------------------------------------
+static void sendCors() {
+    g_http->sendHeader("Access-Control-Allow-Origin", "*");
+    g_http->sendHeader("Access-Control-Allow-Headers", "*");
+    g_http->sendHeader("Access-Control-Allow-Private-Network", "true");
+    g_http->sendHeader("Cache-Control", "no-store");
+}
+
+static bool httpAuthorised() {
+    if (g_http->hasArg("t") && g_http->arg("t") == cfg.httpToken) return true;
+    sendCors();
+    g_http->send(403, "text/plain", "forbidden");
+    return false;
+}
+
+static void httpStatus() {
+    if (!httpAuthorised()) return;
+    String s = "{\"name\":\"";
+    s += cfg.bleName;
+    s += "\",\"fw\":\"" FW_VERSION "\",\"time\":";
+    s += (unsigned long)time(nullptr);
+    s += "}";
+    sendCors();
+    g_http->send(200, "application/json", s);
+}
+
+struct JsonCtx { String *s; bool first; };
+static void jsonFile(const char *name, size_t size, time_t mt, void *ctx) {
+    JsonCtx *c = (JsonCtx *)ctx;
+    if (!c->first) *c->s += ",";
+    c->first = false;
+    *c->s += "{\"n\":\"";
+    *c->s += name;
+    *c->s += "\",\"s\":";
+    *c->s += (unsigned long)size;
+    *c->s += ",\"t\":";
+    *c->s += (unsigned long)mt;
+    *c->s += "}";
+}
+
+static void httpFiles() {
+    if (!httpAuthorised()) return;
+    String s = "[";
+    JsonCtx ctx = { &s, true };
+    uint32_t total = 0;
+    storageList(0, 1000, jsonFile, &ctx, total);
+    s += "]";
+    sendCors();
+    g_http->send(200, "application/json", s);
+}
+
+static void httpDownload() {
+    if (!httpAuthorised()) return;
+    String name = g_http->arg("name");
+    char path[96];
+    if (!storageReady() || !storagePath(name.c_str(), path, sizeof(path))) {
+        sendCors();
+        g_http->send(400, "text/plain", "bad name");
+        return;
+    }
+    File f = storageFS().open(path, FILE_READ);
+    if (!f) {
+        sendCors();
+        g_http->send(404, "text/plain", "not found");
+        return;
+    }
+    const char *mime = "application/octet-stream";
+    if (name.endsWith(".jpg")) mime = "image/jpeg";
+    else if (name.endsWith(".avi")) mime = "video/x-msvideo";
+    sendCors();
+    g_http->streamFile(f, mime);
+    f.close();
+}
+
+static void httpNotFound() {
+    sendCors();
+    if (g_http->method() == HTTP_OPTIONS) g_http->send(204);
+    else g_http->send(404, "text/plain", "not found");
+}
+
+static void startHttp() {
+    if (g_http) return;
+    g_http = new WebServer(80);
+    g_http->on("/status", HTTP_GET, httpStatus);
+    g_http->on("/files", HTTP_GET, httpFiles);
+    g_http->on("/dl", HTTP_GET, httpDownload);
+    g_http->onNotFound(httpNotFound);
+    g_http->begin();
+    Serial.println("HTTP download server started");
+}
+
+static void stopHttp() {
+    if (!g_http) return;
+    g_http->stop();
+    delete g_http;
+    g_http = nullptr;
+}
+
+// ----------------------------------------------------
+// Station state machine
+// ----------------------------------------------------
+bool wifiConnectNow() {
+    if (!cfg.wifiSsid[0]) return false;
+    g_state = WS_CONNECTING;
+    g_t0 = millis();
+    WiFi.setAutoReconnect(true);
+    WiFi.begin(cfg.wifiSsid, cfg.wifiPass[0] ? cfg.wifiPass : nullptr);
+    bleReplyf(BLE_CONN_ALL, "WIFIEV:connecting");
+    return true;
+}
+
+void wifiDisconnectNow() {
+    WiFi.setAutoReconnect(false);
+    WiFi.disconnect(false, false);
+    stopHttp();
+    g_state = WS_IDLE;
+    restoreControllerChannel();
+    bleReplyf(BLE_CONN_ALL, "WIFIEV:disconnected");
+}
+
+void wifiBegin() {
+    if (cfg.wifiAuto && cfg.wifiSsid[0]) wifiConnectNow();
+}
+
+bool wifiConnected()  { return g_state == WS_CONNECTED && WiFi.status() == WL_CONNECTED; }
+bool wifiRadioBusy()  { return g_state == WS_CONNECTING || g_scanning; }
+
+bool wifiOnControllerChannel() {
+    if (!wifiConnected()) return true;
+    uint8_t ch = 0;
+    wifi_second_chan_t sc;
+    esp_wifi_get_channel(&ch, &sc);
+    return ch == WIFI_CHANNEL;
+}
+
+const char *wifiStateName() {
+    switch (g_state) {
+        case WS_CONNECTING: return "connecting";
+        case WS_CONNECTED:  return "connected";
+        case WS_FAILED:     return "failed";
+        default:            return "idle";
+    }
+}
+
+void wifiLoop() {
+    if (g_state == WS_CONNECTING) {
+        if (WiFi.status() == WL_CONNECTED) {
+            g_state = WS_CONNECTED;
+            startHttp();
+            bleReplyf(BLE_CONN_ALL, "WIFIEV:connected|%s|%d", WiFi.localIP().toString().c_str(), (int)WiFi.channel());
+            if (cfg.ntpAuto) wifiStartNtp();
+        } else if (millis() - g_t0 > 20000) {
+            WiFi.setAutoReconnect(false);
+            WiFi.disconnect(false, false);
+            g_state = WS_FAILED;
+            restoreControllerChannel();
+            bleReplyf(BLE_CONN_ALL, "WIFIEV:failed|timeout");
+        }
+    } else if (g_state == WS_CONNECTED) {
+        if (WiFi.status() != WL_CONNECTED) {
+            stopHttp();
+            g_state = WS_CONNECTING;      // auto-reconnect is on; give it 20 s before giving up
+            g_t0 = millis();
+            bleReplyf(BLE_CONN_ALL, "WIFIEV:lost");
+        } else if (g_http) {
+            g_http->handleClient();
+        }
+    }
+    wifiPollNtp();
+}
+
+// ----------------------------------------------------
+// NTP
+// ----------------------------------------------------
+void wifiStartNtp() {
+    if (!wifiConnected()) return;
+    sntp_set_sync_status(SNTP_SYNC_STATUS_RESET);
+    configTime(0, 0, "pool.ntp.org", "time.google.com", "time.cloudflare.com");
+    g_ntpDeadline = millis() + 15000;
+    if (g_ntpDeadline == 0) g_ntpDeadline = 1;
+}
+
+void wifiPollNtp() {
+    if (!g_ntpDeadline) return;
+    if (sntp_get_sync_status() == SNTP_SYNC_STATUS_COMPLETED) {
+        g_ntpDeadline = 0;
+        bleReplyf(BLE_CONN_ALL, "TIME:epoch=%lu|tz=%d|valid=1|src=ntp", (unsigned long)time(nullptr), (int)cfg.tzMin);
+    } else if ((int32_t)(millis() - g_ntpDeadline) > 0) {
+        g_ntpDeadline = 0;
+        bleReplyf(BLE_CONN_ALL, "ERR:ntp|timeout");
+    }
+}
+
+// ----------------------------------------------------
+// Scan / status
+// ----------------------------------------------------
+void wifiScanAndReport(uint16_t conn) {
+    g_scanning = true;
+    int n = WiFi.scanNetworks(false, false);   // blocking; pauses ESP-NOW/raw for a couple of seconds
+    int sent = 0;
+    for (int i = 0; i < n && sent < 16; i++) {
+        String ssid = WiFi.SSID(i);
+        if (ssid.length() == 0 || ssid.length() > 32) continue;
+        char hex[72];
+        toHex(ssid.c_str(), hex, sizeof(hex));
+        bleReplyf(conn, "WSCAN:%s|%d|%d|%d", hex, (int)WiFi.RSSI(i), (int)WiFi.channel(i),
+                  WiFi.encryptionType(i) != WIFI_AUTH_OPEN ? 1 : 0);
+        sent++;
+    }
+    WiFi.scanDelete();
+    if (!wifiConnected()) restoreControllerChannel();
+    g_scanning = false;
+    bleReplyf(conn, "WSCANEND:%d", sent);
+}
+
+void wifiStatusLine(char *out, size_t n) {
+    char hex[72];
+    toHex(cfg.wifiSsid, hex, sizeof(hex));
+    bool up = wifiConnected();
+    snprintf(out, n, "WIFI:st=%s|ssid=%s|saved=%d|auto=%d|ntp=%d|ip=%s|rssi=%d|ch=%d|http=%d|token=%s",
+             wifiStateName(), hex, cfg.wifiSsid[0] ? 1 : 0, cfg.wifiAuto ? 1 : 0, cfg.ntpAuto ? 1 : 0,
+             up ? WiFi.localIP().toString().c_str() : "", up ? (int)WiFi.RSSI() : 0,
+             up ? (int)WiFi.channel() : 0, g_http ? 1 : 0, cfg.httpToken);
+}
