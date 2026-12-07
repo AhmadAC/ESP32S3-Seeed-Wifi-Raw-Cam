@@ -25,12 +25,19 @@ bool storageBegin() {
     g_statsValid = false;
 
     SPI.begin(SD_SCK_PIN, SD_MISO_PIN, SD_MOSI_PIN, SD_CS_PIN);
-    if (SD.begin(SD_CS_PIN, SPI, SD_FREQ_HZ) && SD.cardType() != CARD_NONE) {
+    bool sdOk = SD.begin(SD_CS_PIN, SPI, SD_FREQ_HZ) && SD.cardType() != CARD_NONE;
+    if (!sdOk) {                                   // some cards/adapters only work at a slower clock
+        SD.end();
+        sdOk = SD.begin(SD_CS_PIN, SPI, 4000000) && SD.cardType() != CARD_NONE;
+    }
+    if (sdOk) {
+        Serial.printf("SD card: %llu MB\n", (unsigned long long)(SD.cardSize() / (1024 * 1024)));
         g_fs = &SD;
         g_isSd = true;
         g_kind = "sd";
     } else {
         SD.end();
+        Serial.println("No usable SD card (needs FAT32, fully inserted) - using the small internal flash instead");
         if (LittleFS.begin(true)) {      // true = format on first use
             g_fs = &LittleFS;
             g_isSd = false;
@@ -43,6 +50,8 @@ bool storageBegin() {
 }
 
 bool        storageReady() { return g_fs != nullptr; }
+bool        storageIsSd()  { return g_fs != nullptr && g_isSd; }
+uint64_t    storageFreeBytes() { uint64_t t, u; storageStats(t, u, false); return t > u ? t - u : 0; }
 const char *storageKind()  { return g_kind; }
 fs::FS     &storageFS()    { return *g_fs; }
 

@@ -8,6 +8,8 @@ typedef void (*StorageListCb)(const char *name, size_t size, time_t mtime, void 
 
 bool        storageBegin();                 // mount SD, else fall back to LittleFS
 bool        storageReady();
+bool        storageIsSd();
+uint64_t    storageFreeBytes();
 const char *storageKind();                  // "sd", "flash" or "none"
 fs::FS     &storageFS();
 void        storageStats(uint64_t &total, uint64_t &used, bool force = false);

@@ -124,9 +124,12 @@ bool cameraCapturePhoto(char *nameOut, size_t nameLen, size_t &bytes, uint8_t &s
     if (!g_ok)            { *err = "camera not ready"; return false; }
     if (!storageReady())  { *err = "no storage";       return false; }
 
-    uint64_t total, used;
-    storageStats(total, used, false);
-    if (total > used && total - used < 2 * 1024 * 1024) { *err = "storage full"; return false; }
+    // The SD card needs a few MB of headroom; the tiny internal flash only needs room for one JPEG.
+    uint64_t need = storageIsSd() ? 2ULL * 1024 * 1024 : 160ULL * 1024;
+    if (storageFreeBytes() < need) {
+        *err = storageIsSd() ? "storage full" : "no SD card (internal flash is full)";
+        return false;
+    }
 
     // While a video is recording the sensor must not change resolution: keep the current mode.
     bool rec = recActive();

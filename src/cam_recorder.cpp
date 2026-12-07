@@ -10,7 +10,6 @@
 #define OFF_STRF         172
 #define OFF_MOVI_SIZE    216
 #define OFF_MOVI_FOURCC  220
-#define MIN_FREE_BYTES   (1024UL * 1024UL)
 
 static struct {
     bool      active = false;
@@ -22,6 +21,7 @@ static struct {
     uint32_t  maxChunk = 0;
     uint32_t  freeAtStart = 0;
     uint32_t  written = 0;
+    uint32_t  margin = 0;        // space to keep free
     uint32_t *index = nullptr;   // pairs of {offset,size}
     uint32_t  indexCap = 0;
 } R;
@@ -72,7 +72,8 @@ bool recStart(uint16_t w, uint16_t h, char *nameOut, size_t nameLen, const char 
     uint64_t total, used;
     storageStats(total, used, true);
     uint64_t freeB = total > used ? total - used : 0;
-    if (freeB < 4 * MIN_FREE_BYTES) { *err = "storage full"; return false; }
+    R.margin = storageIsSd() ? 1024UL * 1024UL : 64UL * 1024UL;
+    if (freeB < 4 * (uint64_t)R.margin) { *err = storageIsSd() ? "storage full" : "no SD card (internal flash too small for video)"; return false; }
 
     if (!storageNewName("VID", "avi", R.name, sizeof(R.name))) { *err = "name"; return false; }
     char path[96];
@@ -135,7 +136,7 @@ const char *recCheckLimits() {
     if (!R.active) return nullptr;
     if (millis() - R.startMs >= (uint32_t)cfg.maxRecSec * 1000UL) return "time limit";
     if (R.frames >= R.indexCap) return "frame limit";
-    if (R.written + MIN_FREE_BYTES > R.freeAtStart) return "storage full";
+    if (R.written + R.margin > R.freeAtStart) return "storage full";
     return nullptr;
 }
 
