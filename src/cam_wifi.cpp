@@ -253,7 +253,30 @@ void wifiDisconnectNow() {
     bleReplyf(BLE_CONN_ALL, "WIFIEV:disconnected");
 }
 
+// Serial diagnostics: WHY the station link drops is the key to the slow / disconnecting live view.
+// Common reasons: 200 beacon timeout / 201 no AP found (radio or range), 2 auth expired, 8 left by the AP,
+// 15 / 204 handshake timeout (AP side), 6 / 7 class-2/3 frame from a non-associated station (AP lost our state).
+static void onWifiEvent(WiFiEvent_t ev, WiFiEventInfo_t info) {
+    if (ev == ARDUINO_EVENT_WIFI_STA_DISCONNECTED) {
+        Serial.printf("WIFI: disconnected, reason %d\n", (int)info.wifi_sta_disconnected.reason);
+    } else if (ev == ARDUINO_EVENT_WIFI_STA_CONNECTED) {
+        Serial.printf("WIFI: associated, channel %d\n", (int)info.wifi_sta_connected.channel);
+    }
+}
+
+static void wifiDiagTick() {
+    static uint32_t last = 0;
+    if (millis() - last < 5000) return;
+    last = millis();
+    wifi_ps_type_t ps = WIFI_PS_NONE;
+    esp_wifi_get_ps(&ps);
+    Serial.printf("WIFI: rssi %d dBm, ch %d, ps %d, heap %u, psram %u, stream %d\n",
+                  (int)WiFi.RSSI(), (int)WiFi.channel(), (int)ps,
+                  (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getFreePsram(), streamRunning() ? 1 : 0);
+}
+
 void wifiBegin() {
+    WiFi.onEvent(onWifiEvent);
     if (cfg.wifiAuto && cfg.wifiSsid[0]) wifiConnectNow();
 }
 
@@ -301,6 +324,7 @@ void wifiLoop() {
             g_t0 = millis();
             bleReplyf(BLE_CONN_ALL, "WIFIEV:lost");
         } else if (g_http) {
+            wifiDiagTick();
             g_inHttp = true;
             g_http->handleClient();
             g_inHttp = false;
