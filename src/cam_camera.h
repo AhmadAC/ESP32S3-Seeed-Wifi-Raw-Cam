@@ -9,6 +9,7 @@ bool                 cameraBegin();
 bool                 cameraReady();
 const FrameSizeInfo &cameraSizeInfo(uint8_t idx);
 uint8_t              cameraCurrentSize();
+bool                 cameraResync();                   // re-applies the current size to the sensor
 bool                 cameraSetSize(uint8_t idx);       // switches resolution and discards stale frames
 void                 cameraSetQuality(uint8_t q);
 void                 cameraApplyImageSettings();       // flip, mirror, brightness, contrast, saturation

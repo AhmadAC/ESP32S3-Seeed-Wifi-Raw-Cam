@@ -34,7 +34,12 @@ static const FrameSizeInfo SIZES[FRAME_SIZE_COUNT] = {
 };
 
 static bool    g_ok = false;
-static uint8_t g_size = 1;
+// Index of the size the SENSOR is currently set to. esp_camera_init() below starts at UXGA (the largest
+// size, so the frame buffers are big enough for photos), so this must start there too. It used to start at 1
+// (QVGA): cameraSetSize(1) then thought "already QVGA" and returned early, leaving the sensor at UXGA and
+// streaming 60-100 KB frames that never survive the radio links intact.
+#define INIT_SIZE_IDX  (FRAME_SIZE_COUNT - 1)
+static uint8_t g_size = INIT_SIZE_IDX;
 
 bool cameraReady() { return g_ok; }
 uint8_t cameraCurrentSize() { return g_size; }
@@ -80,9 +85,22 @@ bool cameraBegin() {
         return false;
     }
     g_ok = true;
+    g_size = INIT_SIZE_IDX;         // what esp_camera_init() just configured
     cameraApplyImageSettings();
     cameraSetSize(cfg.sizeStream);
-    Serial.println("Camera initialized!");
+    Serial.printf("Camera initialized, stream size index %u (%ux%u)\n",
+                  (unsigned)g_size, (unsigned)SIZES[g_size].w, (unsigned)SIZES[g_size].h);
+    return true;
+}
+
+// Re-applies the size we believe the sensor has. Used when a frame arrives with different dimensions
+// (sensor reset / brown-out / out-of-sync bookkeeping) so the stream heals itself.
+bool cameraResync() {
+    if (!g_ok) return false;
+    sensor_t *s = esp_camera_sensor_get();
+    if (!s) return false;
+    if (s->set_framesize(s, SIZES[g_size].fs) != 0) return false;
+    cameraFlush(2);
     return true;
 }
 

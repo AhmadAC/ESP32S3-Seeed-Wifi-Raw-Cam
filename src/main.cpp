@@ -32,6 +32,7 @@
 static uint16_t frameCounter = 0;
 static uint32_t statFrames = 0;
 static uint32_t statDropped = 0;
+static uint32_t statResync = 0;
 static uint32_t statLastLog = 0;
 static uint32_t lastFrameMs = 0;
 
@@ -79,6 +80,18 @@ void loop() {
 
     camera_fb_t *fb = esp_camera_fb_get();
     if (fb) {
+        // The sensor should deliver the size we think it has; otherwise frames are far too big for the radio
+        // links (one lost chunk loses the whole frame) and the watch never completes one. Heal it, but at most
+        // every 2 s and never block the stream on it (the MAX_JPEG_BYTES guard below still applies).
+        static uint32_t lastResync = 0;
+        const FrameSizeInfo &want = cameraSizeInfo(cameraCurrentSize());
+        if (!recActive() && (fb->width != want.w || fb->height != want.h) && millis() - lastResync > 2000) {
+            lastResync = millis();
+            statResync++;
+            Serial.printf("frame is %ux%u but %ux%u expected: re-applying size (#%u)\n",
+                          (unsigned)fb->width, (unsigned)fb->height, (unsigned)want.w, (unsigned)want.h, (unsigned)statResync);
+            cameraResync();      // takes effect from the next frame
+        }
         bool okLen = fb->len > 0 && fb->len <= MAX_JPEG_BYTES;
         if (wantRec && fb->len > 0) {
             if (!recWriteFrame(fb)) cmdFinishRecording("write error");
@@ -98,8 +111,8 @@ void loop() {
     uint32_t now = millis();
     if (now - statLastLog > 5000) {
         statLastLog = now;
-        Serial.printf("frames sent %u, dropped %u, raw=%d espnow=%d ble=%d rec=%d\n",
-                      (unsigned)statFrames, (unsigned)statDropped, wantRaw, wantNow, wantBle, wantRec);
+        Serial.printf("frames sent %u, dropped %u, resync %u, raw=%d espnow=%d ble=%d rec=%d\n",
+                      (unsigned)statFrames, (unsigned)statDropped, (unsigned)statResync, wantRaw, wantNow, wantBle, wantRec);
     }
     delay(5);
 }
