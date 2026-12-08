@@ -10,6 +10,7 @@ function switchTab(name) {
 window.addEventListener("DOMContentLoaded", () => {
   initBackendUI();
   initCameraUi();
+  wifiInit();                       // saved camera address + automatic Wi-Fi connect
   let tab = "camera";
   try { tab = localStorage.getItem("pycam_tab") || tab; } catch (e) {}
   switchTab(document.getElementById(`tab-${tab}`) ? tab : "camera");

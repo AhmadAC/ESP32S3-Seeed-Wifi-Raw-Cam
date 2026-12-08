@@ -10,9 +10,11 @@
 #include "esp_camera.h"
 
 #define BLE_CONN_ALL  0xFFFF
+#define BLE_CONN_HTTP 0xFFFE   // pseudo connection: replies are captured for the Wi-Fi /cmd endpoint
 
 void   bleBegin();
 void   bleLoop();                                   // runs queued commands + file transfers (call from loop())
+void   bleSetCapture(String *out);                  // while set, BLE_CONN_HTTP / BLE_CONN_ALL replies are also appended here
 void   bleReplyLine(uint16_t conn, const char *line);
 void   bleReplyf(uint16_t conn, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 int    bleVideoSubscribers();

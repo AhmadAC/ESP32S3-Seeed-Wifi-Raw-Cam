@@ -1,4 +1,5 @@
-// cam_wifi.h - optional station connection to a router: credentials, NTP and a token protected download server.
+// cam_wifi.h - optional station connection to a router: credentials, NTP, mDNS and a token protected HTTP server
+// (/status /files /dl, plus /snap for live view and /cmd to run control commands, so the phone app works without Bluetooth).
 //
 // NOTE: ESP-NOW and the raw injection transport only work while the radio sits on WIFI_CHANNEL.
 // While the camera is joined to a router on a different channel those two transports are paused

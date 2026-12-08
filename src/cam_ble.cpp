@@ -275,7 +275,16 @@ static void sendLineTo(Conn &c, const char *line) {
     }
 }
 
+static String *g_capture = nullptr;
+
+void bleSetCapture(String *out) { g_capture = out; }
+
 void bleReplyLine(uint16_t conn, const char *line) {
+    if (g_capture && (conn == BLE_CONN_HTTP || conn == BLE_CONN_ALL)) {
+        *g_capture += line;
+        *g_capture += '\n';
+    }
+    if (conn == BLE_CONN_HTTP) return;          // HTTP only: nothing to notify over BLE
     for (auto &c : g_conn) {
         if (!c.used) continue;
         if (conn != BLE_CONN_ALL && c.handle != conn) continue;

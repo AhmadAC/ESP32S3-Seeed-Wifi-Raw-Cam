@@ -12,8 +12,9 @@ const CAM_CTL_RX_UUID     = "7d1c0003-3a0e-4f5b-9c11-5e57a7c4c0de";
 const CAM_CTL_TX_UUID     = "7d1c0004-3a0e-4f5b-9c11-5e57a7c4c0de";
 const WRITE_CHUNK_BYTES   = 100;      // safe for any negotiated MTU on iOS
 
-let isConnected = false;
-let isConnecting = false;
+let isConnected = false;            // true while a session is open, over either transport
+let isConnecting = false;           // Bluetooth connect in progress (Wi-Fi has wifiConnecting in wifi.js)
+let transport = null;               // "ble" | "wifi" | null: which link the current session runs over
 let bleBackend = null;
 let nativeDeviceId = null;
 let activeNativeListeners = [];
@@ -86,9 +87,8 @@ function setUiState(statusText, dotColor, btnText) {
   if (st) st.innerText = statusText;
   const dot = document.getElementById("status-dot");
   if (dot) { dot.style.background = dotColor; dot.style.boxShadow = `0 0 6px ${dotColor}`; }
-  const btn = document.getElementById("connect-btn");
-  if (btn) btn.querySelector("span").innerText = btnText;
   document.body.classList.toggle("is-connected", statusText === "Connected");
+  if (typeof updateTransportUi === "function") updateTransportUi();   // button labels + "Connected · Bluetooth/Wi-Fi"
 }
 
 // ---------------------------------------------------------------- backend selection
@@ -257,13 +257,20 @@ function request(cmd, match, timeout = 5000) {
 const lineStarts = (prefix) => (l) => l.startsWith(prefix);
 
 // ---------------------------------------------------------------- connect / disconnect
+// Bluetooth button: connect / disconnect, or (while on Wi-Fi) switch back to Bluetooth.
 async function toggleConnection() {
-  if (isConnecting) return;
-  if (isConnected) await disconnectDevice();
+  if (isConnecting || wifiConnecting) return;
+  if (transport === "ble") await disconnectDevice();
+  else if (transport === "wifi") await switchToBle();
   else await connectDevice();
 }
 
-async function connectDevice() {
+function readLastDevice() {
+  try { const o = JSON.parse(localStorage.getItem("pycam_last_device") || "null"); if (o && o.id) return o; } catch (e) {}
+  return null;
+}
+
+async function connectDevice(opts = {}) {
   if (isConnecting || isConnected) return;
   isConnecting = true;
   const backend = getBleBackend();
@@ -274,15 +281,28 @@ async function connectDevice() {
     return;
   }
   setUiState("Connecting...", "#f59e0b", "Connecting");
-  appendLog("BLE", "Opening BLE device picker...");
   try {
     if (backend.type === "capacitor") {
       const Ble = backend.ble;
       await Ble.initialize();
+      const last = opts.preferSaved ? readLastDevice() : null;
+      if (last) {                                   // switching back from Wi-Fi: reuse the camera we already know
+        try {
+          appendLog("BLE", `Reconnecting to ${last.name || last.id}...`);
+          await connectNative(Ble, last.id, last.name, 7000);
+          return;
+        } catch (e) {
+          appendLog("BLE", "Saved camera not reachable, opening the picker...");
+          try { await Ble.disconnect({ deviceId: last.id }); } catch (e2) {}
+          await clearNativeListeners();
+        }
+      }
+      appendLog("BLE", "Opening BLE device picker...");
       const device = await Ble.requestDevice({ services: [CAM_SERVICE_UUID] });
       if (!device || !device.deviceId) throw new Error("No device selected.");
       await connectNative(Ble, device.deviceId, device.name);
     } else {
+      appendLog("BLE", "Opening BLE device picker...");
       webDevice = await navigator.bluetooth.requestDevice({
         filters: [{ services: [CAM_SERVICE_UUID] }, { namePrefix: "pyCAM" }],
         optionalServices: [CAM_SERVICE_UUID],
@@ -300,12 +320,12 @@ async function connectDevice() {
   }
 }
 
-async function connectNative(Ble, deviceId, name) {
+async function connectNative(Ble, deviceId, name, timeoutMs) {
   nativeDeviceId = deviceId;
   appendLog("BLE", `Connecting to ${name || deviceId}...`);
   try { if (Ble.stopLEScan) await Ble.stopLEScan(); } catch (e) {}
   await clearNativeListeners();
-  await Ble.connect({ deviceId });
+  await Ble.connect(timeoutMs ? { deviceId, timeout: timeoutMs } : { deviceId });
   await sleep(600);
 
   const onDisconnectEvent = (info) => {
@@ -333,8 +353,8 @@ async function connectNative(Ble, deviceId, name) {
 
   await Ble.startNotifications({ deviceId, service: CAM_SERVICE_UUID, characteristic: CAM_CTL_TX_UUID });
   appendLog("BLE", "Control notifications registered.");
-  try { localStorage.setItem("pycam_last_device", JSON.stringify({ id: deviceId, name: name || "" })); } catch (e) {}
-  onConnectedSuccess(name || "pyCAM");
+  try { localStorage.setItem("pycam_last_device", JSON.stringify({ id: deviceId, name: name || (readLastDevice() || {}).name || "" })); } catch (e) {}
+  onConnectedSuccess(name || "pyCAM", "ble");
 }
 
 async function connectWeb() {
@@ -348,11 +368,12 @@ async function connectWeb() {
   webTxChar.addEventListener("characteristicvaluechanged", (e) => onNotificationEvent({ value: e.target.value }));
   webVideoChar.addEventListener("characteristicvaluechanged", (e) => onNotificationEvent({ value: e.target.value }));
   await webTxChar.startNotifications();
-  onConnectedSuccess(webDevice.name || "pyCAM");
+  onConnectedSuccess(webDevice.name || "pyCAM", "ble");
 }
 
 async function disconnectDevice() {
   expectReboot = false;
+  userDisconnect = true;                // the user asked for this: do not fall back to Wi-Fi on our own
   const backend = getBleBackend();
   try {
     if (videoNotifyOn) await setVideoNotifications(false);
@@ -387,9 +408,11 @@ async function setVideoNotifications(on) {
   }
 }
 
-function onConnectedSuccess(name) {
+function onConnectedSuccess(name, via) {
+  transport = via || "ble";
   isConnected = true;
   isConnecting = false;
+  userDisconnect = false;
   expectReboot = false;
   currentDeviceName = name;
   lastNotifResultRef = null;
@@ -398,13 +421,24 @@ function onConnectedSuccess(name) {
   const dn = document.getElementById("device-name");
   if (dn) dn.innerText = name;
   setUiState("Connected", "#10b981", "Disconnect");
-  appendLog("BLE", `Connected to ${name}.`);
-  showToast(`Connected to ${name}`, "success");
+  appendLog(transport === "wifi" ? "Wi-Fi" : "BLE", `Connected to ${name}.`);
+  showToast(`Connected to ${name} (${transport === "wifi" ? "Wi-Fi" : "Bluetooth"})`, "success");
   if (typeof camOnConnected === "function") setTimeout(camOnConnected, 500);
 }
 
+// Bluetooth-originated disconnect events (plugin callbacks, failed connects, failed writes).
 function onDisconnectedCleanup() {
+  if (transport === "wifi") return;     // a stale Bluetooth event must not tear down a live Wi-Fi session
+  cleanupSession();
+}
+
+// Ends the current session, whatever the transport, and decides what happens next (reboot reconnect / Wi-Fi fallback).
+function cleanupSession() {
   const wasConnected = isConnected;
+  const wasTransport = transport;
+  const byUser = userDisconnect;
+  userDisconnect = false;
+  transport = null;
   isConnected = false;
   isConnecting = false;
   videoNotifyOn = false;
@@ -417,17 +451,22 @@ function onDisconnectedCleanup() {
   clearNativeListeners();
   const dn = document.getElementById("device-name");
   if (dn) dn.innerText = "None Connected";
-  setUiState("Disconnected", "#f43f5e", "Connect BLE");
+  setUiState("Disconnected", "#f43f5e", "");
   if (wasConnected && typeof camOnDisconnected === "function") camOnDisconnected();
-  if (wasConnected && expectReboot) autoReconnect();
-  else nativeDeviceId = null;
+  if (wasConnected && expectReboot) {
+    if (wasTransport === "wifi") wifiRetryLoop(10, 4000);
+    else autoReconnect();
+  } else {
+    nativeDeviceId = null;
+    if (wasConnected && wasTransport === "ble" && !byUser) wifiFallbackAfterBleLoss();
+  }
 }
 
 // After a rename / reboot the camera drops the link; try to find it again on its own.
 async function autoReconnect() {
   if (reconnecting) return;
   reconnecting = true;
-  setUiState("Rebooting...", "#f59e0b", "Connect BLE");
+  setUiState("Rebooting...", "#f59e0b", "");
   const backend = getBleBackend();
   await sleep(3500);
   for (let attempt = 1; attempt <= 6 && !isConnected; attempt++) {
@@ -452,8 +491,9 @@ async function autoReconnect() {
   reconnecting = false;
   expectReboot = false;
   if (!isConnected) {
-    setUiState("Disconnected", "#f43f5e", "Connect BLE");
-    showToast("Tap Connect BLE to find the camera again", "warn");
+    setUiState("Disconnected", "#f43f5e", "");
+    if (wifiCam) connectWifi({ silent: true }).then((ok) => { if (!ok) showToast("Tap Bluetooth or Wi-Fi to find the camera again", "warn"); });
+    else showToast("Tap Bluetooth to find the camera again", "warn");
   }
 }
 
@@ -505,8 +545,14 @@ async function writeChunk(backend, u8) {
   }
 }
 
+function logTx(commandText) {
+  if (commandText.startsWith("wifi_set")) appendLog("TX", "wifi_set <ssid> <password hidden>");
+  else if (!/^(status|ls|ping|wifi_scan)/.test(commandText)) appendLog("TX", commandText);
+}
+
 async function executeSendCommand(commandText) {
   if (!isConnected) { appendLog("Offline", commandText); throw new Error("Not connected"); }
+  if (transport === "wifi") { await wifiSend(commandText); return; }
   const backend = getBleBackend();
   const payload = new TextEncoder().encode(commandText.endsWith("\n") ? commandText : commandText + "\n");
   try {
@@ -516,8 +562,7 @@ async function executeSendCommand(commandText) {
     }
     txCount++;
     updateCounterDisplay();
-    if (!/^(status|ls|ping|wifi_scan)/.test(commandText) && !commandText.startsWith("wifi_set")) appendLog("TX", commandText);
-    else if (commandText.startsWith("wifi_set")) appendLog("TX", "wifi_set <ssid> <password hidden>");
+    logTx(commandText);
   } catch (err) {
     const msg = err.message || String(err);
     appendLog("Send Error", msg);

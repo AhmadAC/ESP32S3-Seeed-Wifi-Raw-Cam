@@ -11,11 +11,12 @@ const cam = { sys: {}, link: {}, wifi: {}, sto: {}, cfg: {}, clockEpoch: 0, cloc
 const prefs = {
   autoTime: true,
   preferHttp: true,
+  autoWifi: true,
   load() {
     try { Object.assign(this, JSON.parse(localStorage.getItem("pycam_prefs") || "{}")); } catch (e) {}
   },
   save() {
-    try { localStorage.setItem("pycam_prefs", JSON.stringify({ autoTime: this.autoTime, preferHttp: this.preferHttp })); } catch (e) {}
+    try { localStorage.setItem("pycam_prefs", JSON.stringify({ autoTime: this.autoTime, preferHttp: this.preferHttp, autoWifi: this.autoWifi })); } catch (e) {}
   },
 };
 
@@ -70,6 +71,10 @@ function camHandleLine(line) {
     case "WIFI":
       cam.wifi = parseKV(rest);
       cam.wifi.ssidText = hexToText(cam.wifi.ssid);
+      // The camera is on a router: remember where, so Wi-Fi can be used later without Bluetooth.
+      if (cam.wifi.st === "connected" && cam.wifi.ip && cam.wifi.token) {
+        rememberCamera({ ip: cam.wifi.ip, token: cam.wifi.token, host: cam.wifi.host, name: cam.sys.name || currentDeviceName });
+      }
       break;
     case "STO": cam.sto = parseKV(rest); break;
     case "CFG": cam.cfg = parseKV(rest); break;
@@ -81,6 +86,8 @@ function camHandleLine(line) {
     case "REBOOT":
       expectReboot = true;
       showToast("Camera is restarting…", "info");
+      // Over Wi-Fi nothing tells us the link is gone: end the session now so the reconnect loop takes over.
+      if (transport === "wifi") setTimeout(() => { if (transport === "wifi") cleanupSession(); }, 1200);
       break;
     case "PHOTO": {
       const [name, bytes, dims] = rest.split("|");
@@ -254,6 +261,8 @@ function saveWifi(connect) {
 function wifiAction(cmd) {
   if (!isConnected) return showToast("Connect first", "warn");
   if (cmd === "wifi_forget" && !confirm("Forget the saved Wi-Fi network?")) return;
+  if (transport === "wifi" && (cmd === "wifi_disconnect" || cmd === "wifi_forget") &&
+      !confirm("This app is connected to the camera over Wi-Fi, so the connection will end. Continue?")) return;
   sendCommand(cmd).catch(() => {});
 }
 function togglePassVisibility() {
@@ -319,6 +328,8 @@ function handleSendCustom(e) {
 
 // ---------------------------------------------------------------- rendering
 function renderAll() {
+  if (typeof refreshLivePlaceholder === "function") refreshLivePlaceholder();
+  if (typeof renderSavedCamera === "function") renderSavedCamera();
   renderCapture();
   renderCameraSettings();
   renderNetwork();
@@ -436,6 +447,7 @@ function initCameraUi() {
   prefs.load();
   setChecked("pref-autotime", prefs.autoTime);
   setChecked("pref-http", prefs.preferHttp);
+  setChecked("pref-autowifi", prefs.autoWifi);
   const sizeOpts = FRAME_SIZES.map((t, i) => `<option value="${i}">${t}</option>`).join("");
   for (const id of ["cfg-fss", "cfg-fsp", "cfg-fsv"]) $(id).innerHTML = sizeOpts;
   setInterval(renderClock, 1000);

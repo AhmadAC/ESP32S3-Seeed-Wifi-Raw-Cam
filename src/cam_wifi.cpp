@@ -2,8 +2,12 @@
 #include "cam_config.h"
 #include "cam_storage.h"
 #include "cam_ble.h"
+#include "cam_camera.h"
+#include "cam_cmd.h"
 #include <WiFi.h>
 #include <WebServer.h>
+#include <ESPmDNS.h>
+#include "esp_camera.h"
 #include <esp_wifi.h>
 #include <esp_sntp.h>
 
@@ -14,6 +18,9 @@ static uint32_t  g_t0 = 0;
 static bool      g_scanning = false;
 static WebServer *g_http = nullptr;
 static uint32_t  g_ntpDeadline = 0;
+static bool      g_inHttp = false;        // true while WebServer::handleClient() is running
+static bool      g_stopPending = false;   // stopHttp() requested from inside a handler
+static bool      g_mdnsUp = false;
 
 static void restoreControllerChannel() {
     esp_wifi_set_channel(WIFI_CHANNEL, WIFI_SECOND_CHAN_NONE);
@@ -29,8 +36,38 @@ static void toHex(const char *in, char *out, size_t outLen) {
     out[j] = 0;
 }
 
+// mDNS / DNS-SD host name derived from the BLE name: "pyCAM-XIAO" -> "pycam-xiao" (reachable as pycam-xiao.local)
+static void makeHost(char *out, size_t n) {
+    size_t j = 0;
+    for (const char *p = cfg.bleName; *p && j + 1 < n; p++) {
+        char c = (char)tolower((unsigned char)*p);
+        out[j++] = (isalnum((unsigned char)c) ? c : '-');
+    }
+    out[j] = 0;
+    if (!out[0]) strlcpy(out, "pycam", n);
+}
+
+static void startMdns() {
+    if (g_mdnsUp) return;
+    char host[40];
+    makeHost(host, sizeof(host));
+    if (MDNS.begin(host)) {
+        MDNS.addService("http", "tcp", 80);
+        g_mdnsUp = true;
+    }
+}
+
+static void stopMdns() {
+    if (!g_mdnsUp) return;
+    MDNS.end();
+    g_mdnsUp = false;
+}
+
 // ----------------------------------------------------
-// HTTP download server (only runs while joined to a router)
+// HTTP server (only runs while joined to a router):
+//   /status  /files  /dl   - as before
+//   /snap                  - one JPEG from the live sensor (the phone app polls this for live view over Wi-Fi)
+//   /cmd?c=<command>       - runs any control command and returns the reply lines (the BLE protocol, over HTTP)
 // ----------------------------------------------------
 static void sendCors() {
     g_http->sendHeader("Access-Control-Allow-Origin", "*");
@@ -50,7 +87,15 @@ static void httpStatus() {
     if (!httpAuthorised()) return;
     String s = "{\"name\":\"";
     s += cfg.bleName;
-    s += "\",\"fw\":\"" FW_VERSION "\",\"time\":";
+    char host[40];
+    makeHost(host, sizeof(host));
+    s += "\",\"fw\":\"" FW_VERSION "\",\"host\":\"";
+    s += host;
+    s += ".local\",\"ip\":\"";
+    s += WiFi.localIP().toString();
+    s += "\",\"ch\":";
+    s += (int)WiFi.channel();
+    s += ",\"time\":";
     s += (unsigned long)time(nullptr);
     s += "}";
     sendCors();
@@ -105,6 +150,56 @@ static void httpDownload() {
     f.close();
 }
 
+// One JPEG straight from the sensor. Works whatever the "allowed transports" mask says: that mask only
+// governs what the watch / BLE push. Runs in loop() context, so it never races the main frame loop.
+static void httpSnap() {
+    if (!httpAuthorised()) return;
+    if (!cameraReady()) {
+        sendCors();
+        g_http->send(503, "text/plain", "camera not ready");
+        return;
+    }
+    camera_fb_t *fb = esp_camera_fb_get();
+    if (!fb || fb->len == 0) {
+        if (fb) esp_camera_fb_return(fb);
+        sendCors();
+        g_http->send(503, "text/plain", "no frame");
+        return;
+    }
+    sendCors();
+    g_http->setContentLength(fb->len);
+    g_http->send(200, "image/jpeg", "");
+    g_http->sendContent((const char *)fb->buf, fb->len);
+    esp_camera_fb_return(fb);
+}
+
+// Control commands over HTTP. Same text protocol as the BLE control channel; the reply lines come back as
+// the response body. "get" / "abort" are BLE file streaming, over Wi-Fi use /dl instead.
+static void httpCmd() {
+    if (!httpAuthorised()) return;
+    String c = g_http->arg("c");
+    c.trim();
+    sendCors();
+    if (!c.length() || c.length() > 240) {
+        g_http->send(400, "text/plain", "ERR:cmd|bad command\n");
+        return;
+    }
+    String lc = c;
+    lc.toLowerCase();
+    if (lc == "get" || lc.startsWith("get ") || lc == "abort") {
+        g_http->send(200, "text/plain", "ERR:get|not available over Wi-Fi, use /dl\n");
+        return;
+    }
+    char buf[256];
+    strlcpy(buf, c.c_str(), sizeof(buf));
+    String out;
+    out.reserve(1536);
+    bleSetCapture(&out);
+    cmdExecute(BLE_CONN_HTTP, buf);
+    bleSetCapture(nullptr);
+    g_http->send(200, "text/plain", out);
+}
+
 static void httpNotFound() {
     sendCors();
     if (g_http->method() == HTTP_OPTIONS) g_http->send(204);
@@ -117,6 +212,8 @@ static void startHttp() {
     g_http->on("/status", HTTP_GET, httpStatus);
     g_http->on("/files", HTTP_GET, httpFiles);
     g_http->on("/dl", HTTP_GET, httpDownload);
+    g_http->on("/snap", HTTP_GET, httpSnap);
+    g_http->on("/cmd", HTTP_GET, httpCmd);
     g_http->onNotFound(httpNotFound);
     g_http->begin();
     Serial.println("HTTP download server started");
@@ -124,6 +221,7 @@ static void startHttp() {
 
 static void stopHttp() {
     if (!g_http) return;
+    if (g_inHttp) { g_stopPending = true; return; }     // called from a handler (e.g. wifi_disconnect via /cmd)
     g_http->stop();
     delete g_http;
     g_http = nullptr;
@@ -146,6 +244,7 @@ void wifiDisconnectNow() {
     WiFi.setAutoReconnect(false);
     WiFi.disconnect(false, false);
     stopHttp();
+    stopMdns();
     g_state = WS_IDLE;
     restoreControllerChannel();
     bleReplyf(BLE_CONN_ALL, "WIFIEV:disconnected");
@@ -180,6 +279,7 @@ void wifiLoop() {
         if (WiFi.status() == WL_CONNECTED) {
             g_state = WS_CONNECTED;
             startHttp();
+            startMdns();
             bleReplyf(BLE_CONN_ALL, "WIFIEV:connected|%s|%d", WiFi.localIP().toString().c_str(), (int)WiFi.channel());
             if (cfg.ntpAuto) wifiStartNtp();
         } else if (millis() - g_t0 > 20000) {
@@ -192,11 +292,15 @@ void wifiLoop() {
     } else if (g_state == WS_CONNECTED) {
         if (WiFi.status() != WL_CONNECTED) {
             stopHttp();
+            stopMdns();
             g_state = WS_CONNECTING;      // auto-reconnect is on; give it 20 s before giving up
             g_t0 = millis();
             bleReplyf(BLE_CONN_ALL, "WIFIEV:lost");
         } else if (g_http) {
+            g_inHttp = true;
             g_http->handleClient();
+            g_inHttp = false;
+            if (g_stopPending) { g_stopPending = false; stopHttp(); }
         }
     }
     wifiPollNtp();
@@ -247,11 +351,12 @@ void wifiScanAndReport(uint16_t conn) {
 }
 
 void wifiStatusLine(char *out, size_t n) {
-    char hex[72];
+    char hex[72], host[40];
     toHex(cfg.wifiSsid, hex, sizeof(hex));
+    makeHost(host, sizeof(host));
     bool up = wifiConnected();
-    snprintf(out, n, "WIFI:st=%s|ssid=%s|saved=%d|auto=%d|ntp=%d|ip=%s|rssi=%d|ch=%d|http=%d|token=%s",
+    snprintf(out, n, "WIFI:st=%s|ssid=%s|saved=%d|auto=%d|ntp=%d|ip=%s|rssi=%d|ch=%d|http=%d|token=%s|host=%s.local",
              wifiStateName(), hex, cfg.wifiSsid[0] ? 1 : 0, cfg.wifiAuto ? 1 : 0, cfg.ntpAuto ? 1 : 0,
              up ? WiFi.localIP().toString().c_str() : "", up ? (int)WiFi.RSSI() : 0,
-             up ? (int)WiFi.channel() : 0, g_http ? 1 : 0, cfg.httpToken);
+             up ? (int)WiFi.channel() : 0, g_http ? 1 : 0, cfg.httpToken, host);
 }

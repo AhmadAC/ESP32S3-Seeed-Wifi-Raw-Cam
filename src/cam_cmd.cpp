@@ -74,7 +74,7 @@ static void sendStatus(uint16_t conn) {
               linkEspNowRunning() ? 1 : 0, cfg.pycarAuto ? 1 : 0, bleVideoSubscribers(),
               bleConnectionCount(), wifiOnControllerChannel() ? 1 : 0);
 
-    char w[260];
+    char w[320];
     wifiStatusLine(w, sizeof(w));
     bleReplyLine(conn, w);
 

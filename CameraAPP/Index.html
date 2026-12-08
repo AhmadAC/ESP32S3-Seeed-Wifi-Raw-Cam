@@ -25,7 +25,10 @@
           <button type="button" class="chip" onclick="openRenameModal()">✎ Rename</button>
         </div>
       </div>
-      <button id="connect-btn" type="button" class="btn primary" onclick="toggleConnection()"><span>Connect BLE</span></button>
+      <div class="conn-btns">
+        <button id="connect-btn" type="button" class="btn" onclick="toggleConnection()"><span>Bluetooth</span></button>
+        <button id="wifi-btn" type="button" class="btn" onclick="toggleWifiConnection()"><span>Wi-Fi</span></button>
+      </div>
     </div>
   </header>
 
@@ -36,7 +39,7 @@
         <div class="card-title">Live view <span id="live-fps" class="muted right"></span></div>
         <div class="live-box">
           <canvas id="live-canvas" width="320" height="240"></canvas>
-          <div id="live-placeholder">Live view streams over Bluetooth (a few frames per second).</div>
+          <div id="live-placeholder">Connect to the camera, then start the live view.</div>
         </div>
         <button id="live-btn" type="button" class="btn" onclick="toggleLive()"><span>Start live view</span></button>
       </div>
@@ -93,7 +96,7 @@
         <div class="bar"><div id="sto-bar"></div></div>
         <div id="sto-info" class="muted pad-top">—</div>
         <div id="http-info" class="muted"></div>
-        <label class="switch-row">Prefer Wi-Fi downloads when available
+        <label class="switch-row">Prefer Wi-Fi (downloads &amp; live view) when available
           <input type="checkbox" id="pref-http" onchange="prefs.preferHttp=this.checked;prefs.save();" checked></label>
       </div>
 
@@ -114,6 +117,19 @@
 
     <!-- ================= NETWORK ================= -->
     <section id="tab-network" class="tab-panel">
+      <div class="card">
+        <div class="card-title">Connect from this phone over Wi-Fi</div>
+        <div id="saved-cam" class="strong">No camera address saved yet</div>
+        <div id="saved-cam-sub" class="muted"></div>
+        <div class="grid2 pad-top">
+          <button type="button" class="btn primary" onclick="connectWifi({deep:true})">Connect via Wi-Fi</button>
+          <button type="button" class="btn danger" onclick="forgetSavedCamera()">Forget address</button>
+        </div>
+        <label class="switch-row">Connect automatically over Wi-Fi
+          <input type="checkbox" id="pref-autowifi" onchange="prefs.autoWifi=this.checked;prefs.save();" checked></label>
+        <div class="hint">When the app opens, or Bluetooth drops, it reconnects to the saved address. If the camera moved to a new IP, tapping the Wi-Fi button searches your network for it. Phone and camera must be on the same Wi-Fi. Photos, video, settings and files all work over Wi-Fi; Bluetooth is only needed to put the camera on a network.</div>
+      </div>
+
       <div class="card">
         <div class="card-title"><span id="wifi-dot" class="dot"></span> Wi-Fi</div>
         <div id="wifi-state" class="strong">—</div>
@@ -250,6 +266,7 @@
   </div>
 
   <script src="ble.js"></script>
+  <script src="wifi.js"></script>
   <script src="camera.js"></script>
   <script src="files.js"></script>
   <script src="app.js"></script>

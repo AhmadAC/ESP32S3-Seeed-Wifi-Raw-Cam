@@ -25,7 +25,7 @@ function crc32(u8) {
 }
 
 function xferBusy() { return !!xfer; }
-function filesOnConnected() { refreshFiles(); }
+function filesOnConnected() { httpBroken = false; live.wifiBroken = false; refreshFiles(); }
 function filesOnDisconnected() {
   fileList = [];
   renderFiles();
@@ -43,7 +43,8 @@ function renderStorage() {
   setText("sto-info", `${kind} · ${fmtBytes(used)} used of ${fmtBytes(total)}`);
   $("sto-bar").style.width = total ? Math.min(100, (used / total) * 100) + "%" : "0%";
   const w = cam.wifi;
-  setText("http-info", w.st === "connected" && !httpBroken ? `Wi-Fi fast download available (${w.ip})`
+  setText("http-info", transport === "wifi" ? `Connected over Wi-Fi (${wifiCam ? wifiCam.ip : w.ip}) – fast downloads`
+    : w.st === "connected" && !httpBroken ? `Wi-Fi fast download available (${w.ip})`
     : httpBroken ? "Wi-Fi download failed earlier – using Bluetooth" : "Join Wi-Fi (Network tab) for much faster downloads");
 }
 
@@ -140,10 +141,14 @@ async function getFileBlob(f) {
   showProgress(f.name, 0, f.size, "");
   try {
     let blob = null;
-    const w = cam.wifi;
-    if (prefs.preferHttp && !httpBroken && w.st === "connected" && w.ip) {
-      try { blob = await downloadHttp(f); }
-      catch (e) { httpBroken = true; appendLog("Warn", `Wi-Fi download failed (${e.message}); using Bluetooth`); showToast("Wi-Fi download blocked – using Bluetooth", "warn"); renderStorage(); }
+    const target = wifiTarget();
+    const onWifi = transport === "wifi";                         // no Bluetooth to fall back to
+    if (target && (onWifi || (prefs.preferHttp && !httpBroken))) {
+      try { blob = await downloadHttp(f, target); }
+      catch (e) {
+        if (onWifi) throw e;
+        httpBroken = true; appendLog("Warn", `Wi-Fi download failed (${e.message}); using Bluetooth`); showToast("Wi-Fi download blocked – using Bluetooth", "warn"); renderStorage();
+      }
     }
     if (!blob) blob = await downloadBle(f);
     cacheBlob(f.name, blob);
@@ -154,12 +159,13 @@ async function getFileBlob(f) {
   }
 }
 
-async function downloadHttp(f) {
-  const url = `http://${cam.wifi.ip}/dl?t=${cam.wifi.token}&name=${encodeURIComponent(f.name)}`;
+async function downloadHttp(f, target) {
+  const url = `http://${target.ip}/dl?t=${encodeURIComponent(target.token)}&name=${encodeURIComponent(f.name)}`;
   const ctrl = new AbortController();
   const connectTimer = setTimeout(() => ctrl.abort(), 4000);
-  const res = await fetch(url, { signal: ctrl.signal });
-  clearTimeout(connectTimer);
+  let res;
+  try { res = await fetch(url, { signal: ctrl.signal }); }
+  finally { clearTimeout(connectTimer); }
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
   const parts = [];
   let got = 0;
@@ -426,36 +432,99 @@ class AviPlayer {
   destroy() { this.pause(); this.onTick = this.onState = null; }
 }
 
-// ---------------------------------------------------------------- live view (BLE video characteristic)
-const live = { on: false, frames: new Map(), shown: 0, count: 0, t0: 0, decoding: false };
+// ---------------------------------------------------------------- live view
+// Two sources: Wi-Fi (the camera's /snap endpoint polled in a loop: smooth, no Bluetooth needed) or the BLE video
+// characteristic. Wi-Fi is used whenever the phone can reach the camera's HTTP server.
+const live = { on: false, src: "ble", run: 0, wifiBroken: false, frames: new Map(), count: 0, t0: 0, decoding: false };
+
+function liveSource() {
+  if (transport === "wifi") return "wifi";
+  if (prefs.preferHttp && !live.wifiBroken && wifiTarget()) return "wifi";
+  return "ble";
+}
+
+function refreshLivePlaceholder() {
+  if (live.on) return;
+  const src = liveSource();
+  setText("live-placeholder", src === "wifi" ? "Live view streams over Wi-Fi."
+    : "Live view streams over Bluetooth (a few frames per second). Add the camera to your Wi-Fi in the Network tab for smooth video.");
+}
+
+function setLiveButton(on) {
+  const btn = $("live-btn");
+  if (btn) btn.querySelector("span").textContent = on ? "Stop live view" : "Start live view";
+  const ph = $("live-placeholder");
+  if (ph) ph.style.display = on ? "none" : "flex";
+}
 
 async function toggleLive() {
   if (live.on) { await stopLive(); return; }
   if (!isConnected) return showToast("Connect first", "warn");
+  live.frames.clear();
+  live.count = 0;
+  live.t0 = Date.now();
+  live.src = liveSource();
+  const run = ++live.run;
+  if (live.src === "wifi") {
+    live.on = true;
+    setLiveButton(true);
+    wifiLiveLoop(run);
+    return;
+  }
+  if (!(num(cam.link.allow, 7) & XPORT.BLE)) {
+    showToast("Bluetooth video is switched off in the Radio tab", "warn");
+    return;
+  }
   try {
-    live.frames.clear();
-    live.count = 0;
-    live.t0 = Date.now();
     await setVideoNotifications(true);
     live.on = true;
-    $("live-btn").querySelector("span").textContent = "Stop live view";
-    $("live-placeholder").style.display = "none";
+    setLiveButton(true);
   } catch (e) { showToast("Could not start live view", "error"); }
 }
 
 async function stopLive(silent) {
   if (!live.on && !videoNotifyOn) return;
   live.on = false;
-  if (!silent) { try { await setVideoNotifications(false); } catch (e) {} }
-  const btn = $("live-btn");
-  if (btn) btn.querySelector("span").textContent = "Start live view";
-  const ph = $("live-placeholder");
-  if (ph) ph.style.display = "flex";
+  live.run++;                                       // ends a running Wi-Fi loop
+  if (!silent && videoNotifyOn) { try { await setVideoNotifications(false); } catch (e) {} }
+  setLiveButton(false);
+  refreshLivePlaceholder();
   setText("live-fps", "");
 }
 
+async function wifiLiveLoop(run) {
+  let fails = 0;
+  while (live.on && live.run === run) {
+    const t = wifiTarget();
+    if (!t) break;
+    try {
+      const res = await fetchWithTimeout(`http://${t.ip}/snap?t=${encodeURIComponent(t.token)}&_=${Date.now()}`, 4000);
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      await drawLiveFrame(await res.blob());
+      fails = 0;
+    } catch (e) {
+      if (++fails >= 4) break;
+      await sleep(250);
+      continue;
+    }
+    const cap = num(cam.cfg.fps, 0);                 // honour the camera's frame-rate limit
+    await sleep(cap ? Math.max(0, 1000 / cap - 30) : 0);
+  }
+  if (live.run !== run) return;                      // stopped by the user / tab change
+  // Wi-Fi did not deliver frames
+  const wasBle = transport === "ble";
+  await stopLive(true);
+  if (wasBle) {
+    live.wifiBroken = true;                          // e.g. phone and camera are on different networks
+    showToast("Wi-Fi live view unreachable, using Bluetooth", "warn");
+    toggleLive();
+  } else {
+    showToast("Live view stopped: camera not answering over Wi-Fi", "error");
+  }
+}
+
 function liveOnChunk(b) {
-  if (!live.on) return;
+  if (!live.on || live.src !== "ble") return;
   const dv = new DataView(b.buffer, b.byteOffset, b.byteLength);
   const frameId = dv.getUint16(4, true), idx = dv.getUint16(6, true), total = dv.getUint16(8, true), chunk = dv.getUint16(10, true);
   const payload = b.subarray(12);
@@ -486,7 +555,7 @@ async function drawLiveFrame(blob) {
     if (bmp.close) bmp.close();
     live.count++;
     const s = (Date.now() - live.t0) / 1000;
-    if (live.count % 5 === 0) setText("live-fps", `${(live.count / s).toFixed(1)} fps`);
+    if (live.count % 5 === 0) setText("live-fps", `${(live.count / s).toFixed(1)} fps · ${live.src === "wifi" ? "Wi-Fi" : "Bluetooth"}`);
   } catch (e) {}
   live.decoding = false;
 }
