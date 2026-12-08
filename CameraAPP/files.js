@@ -25,7 +25,7 @@ function crc32(u8) {
 }
 
 function xferBusy() { return !!xfer; }
-function filesOnConnected() { httpBroken = false; live.wifiBroken = false; refreshFiles(); }
+function filesOnConnected() { httpBroken = false; live.wifiBroken = false; live.noStream = false; refreshFiles(); }
 function filesOnDisconnected() {
   fileList = [];
   renderFiles();
@@ -433,9 +433,9 @@ class AviPlayer {
 }
 
 // ---------------------------------------------------------------- live view
-// Two sources: Wi-Fi (the camera's /snap endpoint polled in a loop: smooth, no Bluetooth needed) or the BLE video
-// characteristic. Wi-Fi is used whenever the phone can reach the camera's HTTP server.
-const live = { on: false, src: "ble", run: 0, wifiBroken: false, frames: new Map(), count: 0, t0: 0, decoding: false };
+// Two sources: Wi-Fi (one persistent MJPEG stream from the camera's port 81, falling back to polling /snap on old
+// firmware) or the BLE video characteristic. Wi-Fi is used whenever the phone can reach the camera's HTTP server.
+const live = { on: false, src: "ble", run: 0, wifiBroken: false, noStream: false, abort: null, frames: new Map(), count: 0, t0: 0, decoding: false };
 
 function liveSource() {
   if (transport === "wifi") return "wifi";
@@ -486,17 +486,81 @@ async function stopLive(silent) {
   if (!live.on && !videoNotifyOn) return;
   live.on = false;
   live.run++;                                       // ends a running Wi-Fi loop
+  if (live.abort) { try { live.abort.abort(); } catch (e) {} live.abort = null; }   // closes the MJPEG connection at once
   if (!silent && videoNotifyOn) { try { await setVideoNotifications(false); } catch (e) {} }
   setLiveButton(false);
   refreshLivePlaceholder();
   setText("live-fps", "");
 }
 
+function findHeaderEnd(b) {
+  for (let i = 0; i + 3 < b.length; i++) {
+    if (b[i] === 13 && b[i + 1] === 10 && b[i + 2] === 13 && b[i + 3] === 10) return i;
+  }
+  return -1;
+}
+
+// One persistent MJPEG connection (camera port 81): no TCP handshake and no request round trip per frame.
+// Returns how many frames were received so the caller can decide whether to fall back to polling /snap.
+async function wifiStreamRun(run) {
+  const t = wifiTarget();
+  if (!t) return 0;
+  const ctrl = new AbortController();
+  live.abort = ctrl;
+  let frames = 0;
+  let buf = new Uint8Array(0);
+  const dec = new TextDecoder("latin1");
+  let watchdog = 0;
+  const arm = () => { clearTimeout(watchdog); watchdog = setTimeout(() => ctrl.abort(), 5000); };   // no data for 5 s: reconnect
+  try {
+    arm();
+    const res = await fetch(`http://${t.ip}:81/stream?t=${encodeURIComponent(t.token)}`, { signal: ctrl.signal, cache: "no-store" });
+    if (!res.ok || !res.body) throw new Error(`HTTP ${res.status}`);
+    const reader = res.body.getReader();
+    while (live.on && live.run === run) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      arm();
+      const merged = new Uint8Array(buf.length + value.length);
+      merged.set(buf, 0);
+      merged.set(value, buf.length);
+      buf = merged;
+      for (;;) {
+        const he = findHeaderEnd(buf);
+        if (he < 0) { if (buf.length > 4096) buf = new Uint8Array(0); break; }   // lost sync: start over
+        const m = /content-length:\s*(\d+)/i.exec(dec.decode(buf.subarray(0, he)));
+        if (!m) { buf = buf.subarray(he + 4); continue; }
+        const len = parseInt(m[1], 10);
+        if (!(len > 0) || len > 400000) { buf = new Uint8Array(0); break; }
+        if (buf.length < he + 4 + len) break;                                   // wait for the rest of this JPEG
+        const jpg = buf.slice(he + 4, he + 4 + len);
+        buf = buf.subarray(he + 4 + len);
+        frames++;
+        drawLiveFrame(new Blob([jpg], { type: "image/jpeg" }));                 // not awaited: frames are dropped while the decoder is busy
+      }
+    }
+  } catch (e) { /* aborted, refused or dropped: the caller decides what happens next */ }
+  clearTimeout(watchdog);
+  try { ctrl.abort(); } catch (e) {}
+  if (live.abort === ctrl) live.abort = null;
+  return frames;
+}
+
 async function wifiLiveLoop(run) {
-  let fails = 0;
+  let fails = 0, streamFails = 0;
   while (live.on && live.run === run) {
     const t = wifiTarget();
     if (!t) break;
+
+    if (!live.noStream) {                            // preferred: MJPEG stream on port 81
+      const got = await wifiStreamRun(run);
+      if (!(live.on && live.run === run)) return;
+      if (got > 0) { streamFails = 0; fails = 0; await sleep(300); continue; }
+      if (++streamFails >= 2) live.noStream = true;  // older firmware or port 81 unreachable: poll /snap instead
+      await sleep(250);
+      continue;
+    }
+
     try {
       const res = await fetchWithTimeout(`http://${t.ip}/snap?t=${encodeURIComponent(t.token)}&_=${Date.now()}`, 4000);
       if (!res.ok) throw new Error(`HTTP ${res.status}`);

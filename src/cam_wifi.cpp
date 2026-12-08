@@ -4,6 +4,7 @@
 #include "cam_ble.h"
 #include "cam_camera.h"
 #include "cam_cmd.h"
+#include "cam_stream.h"
 #include <WiFi.h>
 #include <WebServer.h>
 #include <ESPmDNS.h>
@@ -66,7 +67,7 @@ static void stopMdns() {
 // ----------------------------------------------------
 // HTTP server (only runs while joined to a router):
 //   /status  /files  /dl   - as before
-//   /snap                  - one JPEG from the live sensor (the phone app polls this for live view over Wi-Fi)
+//   /snap                  - one JPEG from the live sensor (fallback live view for older apps; see cam_stream.cpp for port 81)
 //   /cmd?c=<command>       - runs any control command and returns the reply lines (the BLE protocol, over HTTP)
 // ----------------------------------------------------
 static void sendCors() {
@@ -217,11 +218,13 @@ static void startHttp() {
     g_http->onNotFound(httpNotFound);
     g_http->begin();
     Serial.println("HTTP download server started");
+    streamStart();      // MJPEG live view on port 81 (own task, one persistent connection)
 }
 
 static void stopHttp() {
     if (!g_http) return;
     if (g_inHttp) { g_stopPending = true; return; }     // called from a handler (e.g. wifi_disconnect via /cmd)
+    streamStop();
     g_http->stop();
     delete g_http;
     g_http = nullptr;
@@ -278,6 +281,7 @@ void wifiLoop() {
     if (g_state == WS_CONNECTING) {
         if (WiFi.status() == WL_CONNECTED) {
             g_state = WS_CONNECTED;
+            WiFi.setSleep(false);       // modem sleep adds up to one beacon interval (~100 ms) to every packet exchange
             startHttp();
             startMdns();
             bleReplyf(BLE_CONN_ALL, "WIFIEV:connected|%s|%d", WiFi.localIP().toString().c_str(), (int)WiFi.channel());
